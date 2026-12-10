@@ -3,7 +3,7 @@ import ipaddress
 import errno
 import itertools
 import threading
-import time
+from typing import NamedTuple
 from urllib.parse import urlsplit
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from time import perf_counter
@@ -18,6 +18,7 @@ except ImportError:
 # CATINBLACKHAT CONFIGURATION
 # ==========================================
 
+VERSION = "1.1"
 TIMEOUT = 0.75
 MAX_WORKERS = 50
 DEFAULT_START_PORT = 1
@@ -36,6 +37,27 @@ RESET = "\033[0m"
 
 
 # ==========================================
+# TARGET (IPv4 OR IPv6)
+# ==========================================
+
+class Target(NamedTuple):
+    name: str       # what the user typed (host part only)
+    family: int     # socket.AF_INET or socket.AF_INET6
+    ip: str         # resolved IP address
+    scope_id: int   # IPv6 zone/scope ID (0 for IPv4 and global IPv6)
+
+    @property
+    def version_label(self):
+        return "IPv6" if self.family == socket.AF_INET6 else "IPv4"
+
+    def sockaddr(self, port):
+        # IPv6 sockets need a 4-tuple; IPv4 sockets need a 2-tuple.
+        if self.family == socket.AF_INET6:
+            return (self.ip, port, 0, self.scope_id)
+        return (self.ip, port)
+
+
+# ==========================================
 # DISPLAY THE ASCII BANNER
 # ==========================================
 
@@ -50,10 +72,10 @@ def show_banner():
     print()
     print(GREEN + BOLD + title + RESET)
     print(f"{GREEN}{'═' * 62}{RESET}")
-    print(f"{BLUE}{BOLD}          TCP / UDP PORT SCANNER  ·  VERSION 1.0{RESET}")
+    print(f"{BLUE}{BOLD}          TCP|UDP PORT SCANNER  //  VERSION {VERSION}{RESET}")
     print(f"{GREEN}{'═' * 62}{RESET}")
     print(f"  {BLUE}Author{RESET} : {YELLOW}CATINBLACKHAT{RESET}")
-    print(f"  {BLUE}Type{RESET}   : TCP / UDP Port Scanner")
+    print(f"  {BLUE}Type{RESET}   : TCP / UDP Port Scanner (IPv4 + IPv6)")
     print(f"{GREEN}{'═' * 62}{RESET}\n")
 
 
@@ -111,61 +133,115 @@ class Spinner:
 # VALIDATE AND RESOLVE THE TARGET
 # ==========================================
 
-def resolve_target(user_input):
-    # Remove leading and trailing whitespace.
-    user_input = user_input.strip()
-
-    if not user_input:
-        raise ValueError("Target cannot be empty.")
+def _as_ip_literal(text):
+    # Return True if text is an IPv4/IPv6 literal (brackets allowed for IPv6).
+    candidate = text.strip()
+    if candidate.startswith("[") and candidate.endswith("]"):
+        candidate = candidate[1:-1]
 
     try:
-        # Accept an IP, domain name, or full URL.
+        ipaddress.ip_address(candidate)
+    except ValueError:
+        return None
+
+    return candidate
+
+
+def _extract_host(user_input):
+    # Pull the host out of an IP, domain name, or full URL.
+    # Bare IPv6 addresses contain colons, so check for a literal first;
+    # urlsplit would mistake part of the address for a port number.
+    literal = _as_ip_literal(user_input)
+    if literal is not None:
+        return literal, True
+
+    try:
         address = user_input if "://" in user_input else "//" + user_input
-        parsed = urlsplit(address)
-        host = parsed.hostname
+        host = urlsplit(address).hostname
     except ValueError as exc:
         raise ValueError("Invalid target format.") from exc
 
     if not host or any(char.isspace() for char in host):
         raise ValueError("Enter a valid IP address, domain, or URL.")
 
-    # Check whether the target is already an IP address.
-    try:
-        parsed_ip = ipaddress.ip_address(host)
-    except ValueError:
-        parsed_ip = None
+    # A URL such as http://[2001:db8::1]:8080/ yields an IPv6 literal here.
+    return host, _as_ip_literal(host) is not None
 
-    if parsed_ip is not None:
-        # This version supports IPv4 only.
-        if parsed_ip.version != 4:
-            raise ValueError("Only IPv4 addresses are supported.")
-        return host, str(parsed_ip)
 
-    # Resolve a domain name to IPv4.
+def resolve_target(user_input):
+    # Returns a list of Target objects (one per unique resolved address).
+    user_input = user_input.strip()
+
+    if not user_input:
+        raise ValueError("Target cannot be empty.")
+
+    host, is_literal = _extract_host(user_input)
+
     try:
         results = socket.getaddrinfo(
             host,
             None,
-            family=socket.AF_INET,
+            family=socket.AF_UNSPEC,
             type=socket.SOCK_STREAM,
+            # Never do a DNS lookup for something that is already an IP.
+            flags=socket.AI_NUMERICHOST if is_literal else 0,
         )
     except socket.gaierror as exc:
         raise ValueError(
             f"Could not resolve '{host}'. Check the hostname or DNS."
         ) from exc
 
-    # Remove duplicate IP addresses.
-    addresses = list(dict.fromkeys(result[4][0] for result in results))
+    targets = {}
+    for family, _type, _proto, _canon, sockaddr in results:
+        if family == socket.AF_INET6:
+            target = Target(host, family, sockaddr[0], sockaddr[3])
+        elif family == socket.AF_INET:
+            target = Target(host, family, sockaddr[0], 0)
+        else:
+            continue
+        # dict keeps the original order and removes duplicates.
+        targets[(target.family, target.ip, target.scope_id)] = target
 
-    if not addresses:
-        raise ValueError("No IPv4 address was found.")
+    if not targets:
+        raise ValueError("No IPv4 or IPv6 address was found.")
 
-    # Scan only the first resolved IPv4 address in this version.
-    if len(addresses) > 1:
-        print(f"{YELLOW}[!]{RESET} Multiple IPv4 addresses found.")
-        print(f"{GREEN}[*]{RESET} Using {BLUE}{addresses[0]}{RESET}")
+    return list(targets.values())
 
-    return host, addresses[0]
+
+def choose_target(candidates):
+    # Pick one address to scan from everything the target resolved to.
+    v4 = [t for t in candidates if t.family == socket.AF_INET]
+    v6 = [t for t in candidates if t.family == socket.AF_INET6]
+
+    if v4 and v6:
+        # The target has both address types, so let the user pick.
+        print(f"\n{GREEN}[*]{RESET} This target has both IPv4 and IPv6 addresses.")
+
+        while True:
+            print(f"{BLUE}Select IP version:{RESET}")
+            print(f"  {BLUE}1.{RESET} IPv4 ({v4[0].ip})")
+            print(f"  {BLUE}2.{RESET} IPv6 ({v6[0].ip})")
+            answer = input(f"{BLUE}Choice [1]: {RESET}").strip() or "1"
+
+            if answer == "1":
+                pool = v4
+                break
+            if answer == "2":
+                pool = v6
+                break
+
+            print(f"{YELLOW}[!]{RESET} Invalid choice. Enter 1 or 2.\n")
+    else:
+        pool = v4 or v6
+
+    # Scan only the first resolved address of the chosen version.
+    if len(pool) > 1:
+        print(
+            f"{YELLOW}[!]{RESET} Multiple {pool[0].version_label} addresses found."
+        )
+        print(f"{GREEN}[*]{RESET} Using {BLUE}{pool[0].ip}{RESET}")
+
+    return pool[0]
 
 
 # ==========================================
@@ -223,12 +299,12 @@ def get_port_range():
 # SCAN ONE TCP PORT
 # ==========================================
 
-def scan_tcp_port(target_ip, port):
+def scan_tcp_port(target, port):
     try:
-        # Create and automatically close a TCP socket.
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        # Create and automatically close a TCP socket (IPv4 or IPv6).
+        with socket.socket(target.family, socket.SOCK_STREAM) as sock:
             sock.settimeout(TIMEOUT)
-            result = sock.connect_ex((target_ip, port))
+            result = sock.connect_ex(target.sockaddr(port))
 
             if result == 0:
                 return port, "OPEN", None
@@ -250,12 +326,12 @@ def scan_tcp_port(target_ip, port):
 # SCAN ONE UDP PORT
 # ==========================================
 
-def scan_udp_port(target_ip, port):
+def scan_udp_port(target, port):
     try:
         # Create a UDP socket. UDP has no TCP-style handshake.
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        with socket.socket(target.family, socket.SOCK_DGRAM) as sock:
             sock.settimeout(TIMEOUT)
-            sock.connect((target_ip, port))
+            sock.connect(target.sockaddr(port))
             sock.send(b"")
 
             try:
@@ -282,7 +358,7 @@ def scan_udp_port(target_ip, port):
 # RUN THE SELECTED SCAN
 # ==========================================
 
-def run_scan(target_ip, start_port, end_port, protocol):
+def run_scan(target, start_port, end_port, protocol):
     # Choose the scanner for the selected protocol.
     scan_function = scan_tcp_port if protocol == "TCP" else scan_udp_port
     total_ports = end_port - start_port + 1
@@ -297,7 +373,7 @@ def run_scan(target_ip, start_port, end_port, protocol):
 
     print(
         f"\n{GREEN}[*]{RESET} Starting {BLUE}{BOLD}{protocol}{RESET} scan "
-        f"on ports {BLUE}{start_port}-{end_port}{RESET}"
+        f"({target.version_label}) on ports {BLUE}{start_port}-{end_port}{RESET}"
     )
     print(f"{GREEN}[*]{RESET} Starting scan\n")
 
@@ -311,7 +387,7 @@ def run_scan(target_ip, start_port, end_port, protocol):
                 # Submit tasks individually so already-submitted work can be cancelled.
                 for port in range(start_port, end_port + 1):
                     futures.append(
-                        executor.submit(scan_function, target_ip, port)
+                        executor.submit(scan_function, target, port)
                     )
 
                 # Process results as they finish.
@@ -353,7 +429,7 @@ def run_scan(target_ip, start_port, end_port, protocol):
     elapsed = perf_counter() - start_time
 
     print(f"\n{GREEN}{'═' * 50}{RESET}")
-    print(f"{BLUE}{BOLD}               {protocol} SCAN SUMMARY{RESET}")
+    print(f"{BLUE}{BOLD}            {protocol} ({target.version_label}) SCAN SUMMARY{RESET}")
     print(f"{GREEN}{'═' * 50}{RESET}")
     print(f"  {BLUE}Ports checked{RESET} : {total_ports}")
     print(f"  {BLUE}Open ports{RESET}    : {GREEN}{len(open_ports)}{RESET}")
@@ -365,12 +441,25 @@ def run_scan(target_ip, start_port, end_port, protocol):
     if open_ports:
         print(f"\n{GREEN}Open ports:{RESET}")
         for port in open_ports:
-            print(f"  → {BLUE}{port}/{protocol}{RESET}")
+            print(f"  * {BLUE}{port}/{protocol}{RESET}")
 
     if protocol == "UDP" and unknown_count:
         print(
             f"\n{YELLOW}[!]{RESET} UDP results can be ambiguous: "
             "no response may mean open or filtered."
+        )
+
+    # If nothing at all answered over IPv6, the likely cause is the local
+    # network rather than the target.
+    if (
+        target.family == socket.AF_INET6
+        and not open_ports
+        and closed_count == 0
+        and (unknown_count + error_count) == total_ports
+    ):
+        print(
+            f"\n{YELLOW}[!]{RESET} No IPv6 response on any port. "
+            "Check that your network has working IPv6 connectivity."
         )
 
     print(f"{GREEN}{'═' * 50}{RESET}")
@@ -387,15 +476,17 @@ def main():
     # Keep asking until the target is valid and resolves successfully.
     while True:
         target_input = input(
-            f"{BLUE}Enter an IP, domain, or website URL: {RESET}"
+            f"{BLUE}Enter an IPv4/IPv6 address, domain, or website URL: {RESET}"
         )
 
         try:
-            target_name, target_ip = resolve_target(target_input)
+            candidates = resolve_target(target_input)
             break
         except ValueError as exc:
             print(f"\n{YELLOW}[!]{RESET} {exc}")
             print(f"{BLUE}Please enter a valid target and try again.\n{RESET}")
+
+    target = choose_target(candidates)
 
     # The port-range function also retries invalid input until it is valid.
     start_port, end_port = get_port_range()
@@ -423,14 +514,14 @@ def main():
     total_ports = end_port - start_port + 1
 
     print(f"\n{GREEN}{'═' * 50}{RESET}")
-    print(f"  {BLUE}Target{RESET}          : {target_name}")
-    print(f"  {BLUE}IPv4{RESET}            : {target_ip}")
+    print(f"  {BLUE}Target{RESET}          : {target.name}")
+    print(f"  {BLUE}{target.version_label}{RESET}            : {target.ip}")
     print(f"  {BLUE}Port range{RESET}      : {start_port}-{end_port}")
     print(f"  {BLUE}Ports per protocol{RESET}: {total_ports}")
     print(f"{GREEN}{'═' * 50}{RESET}")
 
     for protocol in protocol_options[choice]:
-        if not run_scan(target_ip, start_port, end_port, protocol):
+        if not run_scan(target, start_port, end_port, protocol):
             print(f"{YELLOW}[*]{RESET} Scanner stopped.")
             return
 
